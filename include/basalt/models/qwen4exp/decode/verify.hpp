@@ -131,6 +131,9 @@ public:
     void set_route_tail_skip(int rank) { route_tail_skip_ = rank; }
     /// Residency-biased routing: see `kernels::route_prior_top10` (0 = off).
     void set_route_prior(float lambda) { route_prior_ = lambda; }
+    /// The staged share for every verify window: floor(m * share) of a layer's m distinct CPU misses are copied over PCIe
+    /// into staging and computed on CUDA0 (negative = only batch windows, by the built-in cost model).  Before init.
+    void set_pcie_frac(double share) { pcie_frac_ = share; }
     /// What the routing changes did since the start, one line each; empty when none applied.
     std::vector<std::string> route_report() const;
 
@@ -625,6 +628,8 @@ private:
     GpuPlanSink sink_;
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
+    double pcie_frac_ = -1.0;                                     // set_pcie_frac's share (negative: batch windows only)
+    bool stage_single_ = false;                                   // the staged share also runs in one-conversation windows
     uint32_t cur_layer_ = 0;
     static void publish_plan(void* ctx);
     void set_plan_slot();
