@@ -25,7 +25,9 @@ at N times the KV. It takes `--parallel` 2 or more; one slot keeps the pool, whi
 Each slot keeps two checkpoints (end of the system prompt, last turn), so requests that share a long system prompt read it once.
 
 The engine tokenizes every prompt and matches it against what each slot holds. A reply the client sends back unchanged continues the
-slot's own tokens even when the model wrote it in other pieces than the tokenizer cuts the same bytes into (not with images).
+slot's own tokens even when the model wrote it in other pieces than the tokenizer cuts the same bytes into (not with images). That
+holds for the turns after it too: the chat template's markers between turns are matched by id and the text between them by its
+bytes, so an earlier reply in other pieces does not send a later turn back to a checkpoint before it.
 
 ### Session affinity
 
