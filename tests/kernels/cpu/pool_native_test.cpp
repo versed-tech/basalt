@@ -7,7 +7,7 @@
 // quantization, the down rows).  The check runs the formats of the i-quant and NVFP4 packs on random blobs, 1 to 130
 // experts (more than the pool's buffers too), 1 to 8 tokens per expert, at several active worker counts, with a
 // pause longer than the workers' spin in the middle, and fails on the first differing word or untouched output.
-// `--bench` prints the time and rate of one layer of 15 experts.
+// `--bench` prints the time and rate of decode layers of 1 to 15 experts and of a prompt-sized layer.
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert.hpp"
@@ -32,7 +32,7 @@ namespace cpu = basalt::kernels::cpu;
 namespace {
 
 constexpr int H = cpu::H, FF = cpu::FF, MAXT = cpu::MAXT;
-constexpr int kBlobs = 48;   // distinct blobs per format; experts index into them
+constexpr int kBlobs = 160;   // distinct blobs per format; experts index into them (a working set far larger than L3)
 
 // NVFP4: rows quantized from random values with a spread of block scales, and the blob's FP32 scale tail.
 void fill_nvfp4_blob(uint8_t* p, const cpu::NativeFmt& f, uint64_t seed) {
@@ -377,9 +377,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (bench) {   // a decode layer (15 experts x 2 tokens) and a prompt-sized one (96 x 8), experts far apart in memory
+    if (bench) {   // decode layers (1 to 15 experts x 2 tokens: the pool's fixed cost per layer) and a prompt-sized one (96 x 8), experts far apart in memory
         for (const Format& fm : formats) {
-            for (auto shape : {std::pair<int, int>{15, 2}, {96, 8}}) {
+            for (auto shape : {std::pair<int, int>{1, 2}, {2, 2}, {3, 2}, {4, 2}, {6, 2}, {8, 2}, {15, 2}, {96, 8}}) {
                 const int n = shape.first, nt = shape.second, reps = n > 32 ? 40 : 200;
                 std::vector<std::vector<float>> got((size_t) n * (size_t) nt, std::vector<float>(H));
                 std::vector<cpu::ExpertJobMulti> jobs((size_t) n);
