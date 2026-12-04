@@ -337,7 +337,7 @@ private:
         int range = 0;                 ///< the table's rows this slot's rotary positions read (0: the identity rows)
         std::vector<VisImg> imgs;      ///< the pictures in its conversation, by position
     };
-    static constexpr int kVisMaxImages = 32;   ///< pictures a slot's running state names
+    static constexpr int kVisMaxImages = 256;   ///< pictures a slot's running state names
     static constexpr size_t kHeadBytes = 3 * sizeof(int32_t) + (size_t) kVisMaxImages * sizeof(VisImg);
     std::vector<SlotVision> vis_slot{};
     bool embedding_read_ = false;      ///< the read in hand is a picture's rows (its picture is already in the slot's list)
@@ -403,6 +403,11 @@ private:
     double ba_ms{};
     JobRunner ba_thr{};   // queues the adaptive copies beside the windows
     bool ba_job{};
+    /// waits for the adaptive copies the worker is queuing: they read the round (xq) and write its results (xq_copy_ok)
+    void ba_join() {
+        if (ba_job) ba_thr.join();
+        ba_job = false;
+    }
     double bt_run{};
     double bt_commit{};
     double bt_wait0{};
