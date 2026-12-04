@@ -8,6 +8,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
@@ -113,6 +114,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     DecodeGaps& gm = decode_gaps();
     gm.mark(11);
     const Clock::time_point t0 = Clock::now();
+    fl_.t0 = t0;
     decode_events().record(DecodeEvents::kRunEntry, cs_, 1);
     if (!staged_) stage_inputs(T, tokens, pos0);
     staged_ = false;
@@ -296,6 +298,8 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         cur_layer_ = want - 1;
         set_plan_slot();
         const int n = T;
+        const bool ws = dm_ != nullptr && dm_->m_host_ns != nullptr;
+        double ns_pool = 0.0, ns_ple = 0.0;
         progress_at("verify window: the CPU experts of layer", l);
         if (dm_ != nullptr) {   // the ring's own rows and tiers: the pool computes the CPU's entries only
             const basalt::kernels::DmRing& R = dm_->h_ring[k];
@@ -303,6 +307,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             if (pool != nullptr)
                 pool(user, dm_->h_x + (size_t) k * dm_->x_stride, R.ids, n, ss.k, h_ymiss_, l);
             sink_.ext_kind = nullptr;
+            if (ws) ns_pool = 1e6 * ms_since(b);
         } else if (pool != nullptr)
             pool(user, h_x_, h_ids_, n, ss.k,
                  h_ymiss_, l);
@@ -333,8 +338,19 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             std::atomic_thread_fence(std::memory_order_seq_cst);
             basalt::platform::store_fence();
             ms_host += ms_since(tp);
+            ns_ple = 1e6 * ms_since(tp);
+        }
+        const double ns_raise = ws ? 1e6 * ms_since(b) : 0.0;
+        if (ws) {   // --wait-stats: the host's time, passed on before the word is raised
+            dm_->h_host_ns[k] = (uint32_t) std::min(std::max(ns_raise, 1.0), 4.0e9);   // 0 means unknown to the combine
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            basalt::platform::store_fence();
         }
         *flag = want;
+        if (ws) {   // the counters, after the word: off the GPU's path
+            const basalt::kernels::DmRing& R = dm_->h_ring[k];
+            wait_stats_host(T, l, R.ids, R.kind, n * (int) ss.k, ns_pool, ns_ple, ns_raise);
+        }
         if (dm_ != nullptr && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
@@ -354,6 +370,74 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
     }
     if (dm_ != nullptr && dm_->warm != nullptr) warm_pool_->idle_stop();
     return 1;
+}
+
+void Verifier::wait_stats_host(int T, int64_t layer, const int32_t* ids, const int32_t* kind, int n,
+                               double ns_pool, double ns_ple, double ns_raise) {
+    using basalt::kernels::kDmStatLayers;
+    if (layer < 0 || layer >= kDmStatLayers) return;
+    int32_t seen[basalt::kernels::kDmCap];
+    int distinct = 0;
+    for (int i = 0; i < n && i < basalt::kernels::kDmCap; ++i) {
+        if (kind[i] >= 0 || ids[i] < 0) continue;
+        bool dup = false;
+        for (int j = 0; j < distinct && !dup; ++j) dup = seen[j] == ids[i];
+        if (!dup) seen[distinct++] = ids[i];
+    }
+    const size_t tb = (size_t) std::min(std::max(T, 1), basalt::kernels::kDmStatTBins) - 1;
+    unsigned long long* h = dm_->hstat.data() + (tb * kDmStatLayers + (size_t) layer) * DecMoe::kWsHost;
+    h[0] += 1;
+    h[1] += (unsigned long long) distinct;
+    h[2] += (unsigned long long) distinct * basalt::kernels::cpu::expert_layout().blob_bytes(layer);
+    h[3] += (unsigned long long) ns_pool;
+    h[4] += (unsigned long long) ns_ple;
+    h[5] += (unsigned long long) ns_raise;
+}
+
+void Verifier::wait_stats_report() {
+    using namespace basalt::kernels;
+    const size_t words = (size_t) kDmStatWords * kDmStatTBins;
+    std::vector<unsigned long long> w(words);
+    basalt::core::device_copy(w.data(), dm_->wstat, words * 8, cudaMemcpyDeviceToHost);
+    cudaMemset(dm_->wstat, 0, words * 8);
+    // the summary over every width, as before
+    std::vector<unsigned long long> all((size_t) kDmStatWords, 0ull);
+    for (int t = 0; t < kDmStatTBins; ++t)
+        for (int i = 0; i < kDmStatWords; ++i) all[(size_t) i] += w[(size_t) t * kDmStatWords + i];
+    const double nw = (double) dm_->wstat_windows;
+    basalt::log::raw("basalt verify: dm_wait over %lld windows (avg T %.2f):\n%s", (long long) dm_->wstat_windows,
+                     dm_->wstat_t / nw, dec_moe_stats_text(all.data(), nw).c_str());
+    // per width and layer, raw sums (ns, counts): the device's then the host's
+    std::string s;
+    char buf[512];
+    for (int t = 0; t < kDmStatTBins; ++t) {
+        const unsigned long long* win = dm_->hwin.data() + 2 * t;
+        if (win[0] == 0) continue;
+        std::snprintf(buf, sizeof buf, "wstat_win T=%d windows=%llu ns=%llu\n", t + 1, win[0], win[1]);
+        s += buf;
+        for (int l = 0; l < kDmStatLayers; ++l) {
+            const unsigned long long* c = w.data() + (size_t) t * kDmStatWords + kDmStatLayer + kDmStatPerLayer * l;
+            const unsigned long long* h = dm_->hstat.data() + ((size_t) t * kDmStatLayers + l) * DecMoe::kWsHost;
+            if (c[1] == 0 && h[0] == 0) continue;
+            int o = std::snprintf(buf, sizeof buf,
+                                  "wstat T=%d L=%d layers=%llu wait=%llu cpu_late=%llu cuda0_done=%llu cpu_layers=%llu "
+                                  "cpu_entries=%llu cpu_seen=%llu raise=%llu early=%llu early_ns=%llu late=%llu "
+                                  "handoff_ns=%llu hist=",
+                                  t + 1, l, c[1], c[2], c[3], c[5], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]);
+            for (int b = 0; b < kDmStatHist && o > 0 && o < (int) sizeof buf; ++b)
+                o += std::snprintf(buf + o, sizeof buf - (size_t) o, b ? ",%llu" : "%llu", c[16 + b]);
+            if (o > 0 && o < (int) sizeof buf)
+                std::snprintf(buf + o, sizeof buf - (size_t) o,
+                              " host_layers=%llu distinct=%llu bytes=%llu pool_ns=%llu ple_ns=%llu raise_ns=%llu\n",
+                              h[0], h[1], h[2], h[3], h[4], h[5]);
+            s += buf;
+        }
+    }
+    basalt::log::raw("%s", s.c_str());
+    std::fill(dm_->hstat.begin(), dm_->hstat.end(), 0ull);
+    std::fill(dm_->hwin.begin(), dm_->hwin.end(), 0ull);
+    dm_->wstat_windows = 0;
+    dm_->wstat_t = 0;
 }
 
 // The window's results are garbage when one of its bounded device waits timed out (wait_abort.hpp).
@@ -405,17 +489,13 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     if (!ar_plan_intact(err)) return false;
     constexpr int64_t wstat_every = 200;   // windows per report
-    if (dm_ != nullptr && dm_->wstat != nullptr && (dm_->wstat_t += T, ++dm_->wstat_windows == wstat_every)) {
-        // --wait-stats: the last wstat_every windows' counters
-        std::vector<unsigned long long> w((size_t) kDmStatWords);
-        basalt::core::device_copy(w.data(), dm_->wstat, w.size() * 8, cudaMemcpyDeviceToHost);
-        cudaMemset(dm_->wstat, 0, w.size() * 8);
-        const double nw = (double) dm_->wstat_windows;
-        basalt::log::raw("basalt verify: dm_wait over %lld windows (avg T %.2f):\n%s", (long long) dm_->wstat_windows,
-                     dm_->wstat_t / nw, basalt::kernels::dec_moe_stats_text(w.data(), nw).c_str());
-        dm_->wstat_windows = 0;
-        dm_->wstat_t = 0;
+    if (dm_ != nullptr && dm_->wstat != nullptr) {
+        const size_t tb = (size_t) std::min(std::max(T, 1), kDmStatTBins) - 1;
+        dm_->hwin[2 * tb] += 1;
+        dm_->hwin[2 * tb + 1] += (unsigned long long) (1e6 * ms_since(fl_.t0));
     }
+    if (dm_ != nullptr && dm_->wstat != nullptr && (dm_->wstat_t += T, ++dm_->wstat_windows == wstat_every))
+        wait_stats_report();
     // the window does not retire the commit: whoever reads the session from the host or another stream calls wait_commit(),
     // and a finished event is noticed here at no cost
     if (commit_pending_ && cudaEventQuery(commit_done_) == cudaSuccess) commit_pending_ = false;

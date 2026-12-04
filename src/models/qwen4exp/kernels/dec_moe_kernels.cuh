@@ -226,6 +226,7 @@ __global__ void dm_wait_kernel(const DmPlan* plan, const volatile uint32_t* peer
     if ((trigger & 1) != 0) pdl_trigger();
     if (stats != nullptr) {
         stats[1] = dm_clock();
+        stats[5] = 0;   // the host's time is not passed on this path
         dm_poll_tiers(plan, peer_done, host_flag, ring, stats);
         pdl_wait();
         dm_stat_record(stats, plan, layer);

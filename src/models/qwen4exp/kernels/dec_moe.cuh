@@ -4,6 +4,7 @@
 #pragma once
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "dec_moe_stats.cuh"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 
@@ -11,34 +12,6 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int kDmThreads = 256;
-
-__device__ __forceinline__ unsigned long long dm_clock() {
-    unsigned long long t;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-    return t;
-}
-
-// DM_WAIT_STATS: one layer's times (S[0] doorbell, S[1] CUDA0's work done, S[2] the peer landed, S[3] every
-// tier landed, S[4] the CPU pool landed) into the counters; one thread, after every time is stored
-__device__ void dm_stat_record(unsigned long long* S, const DmPlan* plan, int layer) {
-    const int np = plan->counts[2], nc = plan->counts[3];
-    const unsigned long long tr = S[0], tc = S[1];
-    const unsigned long long tp = np > 0 ? S[2] : tr, tl = (np > 0 || nc > 0) ? S[3] : tc;
-    if (nc > 0) {
-        unsigned long long* c = S + kDmStatCpu + 2 * min(nc, 7);
-        c[0] += 1; c[1] += S[4] > tr ? S[4] - tr : 0ull;
-    }
-    const unsigned long long w = tl > tc ? tl - tc : 0ull;
-    unsigned long long* b = S + kDmStatBucket + 8 * min(np, 15);
-    const unsigned long long wp = np > 0 && tp > tc ? tp - tc : 0ull, wc = nc > 0 && S[4] > tc ? S[4] - tc : 0ull;
-    b[0] += 1; b[1] += w > 0; b[2] += w; b[3] += tp > tr ? tp - tr : 0ull; b[4] += tc > tr ? tc - tr : 0ull;
-    b[5] += nc > 0; b[6] += wp; b[7] += wc;
-    if (layer >= 0 && layer < kDmStatLayers) {
-        unsigned long long* l = S + kDmStatLayer + kDmStatPerLayer * layer;
-        l[0] += (unsigned long long) np; l[1] += 1; l[2] += w; l[3] += wc; l[4] += wp;
-        l[5] += tc > tr ? tc - tr : 0ull; l[6] += np > 0 && tp > tr ? tp - tr : 0ull; l[7] += np > 0;
-    }
-}
 
 // ---------------------------------------------------------------- tier plan
 // Entry i (tid < n) of kind `want`: its group (distinct ids in routing order) and position.  s_* are block arrays.

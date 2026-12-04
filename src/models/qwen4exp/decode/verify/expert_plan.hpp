@@ -26,7 +26,7 @@ struct DecMoe {
     void* vscr = nullptr;                    ///< its gate/up rows
     void* xq_pub = nullptr;   // the side stream's q8_1 rows for the ring
     unsigned int* vsync = nullptr;           ///< its counters
-    unsigned long long* wstat = nullptr;   // the per-layer wait counters (device), with --wait-stats
+    unsigned long long* wstat = nullptr;   // the per-layer wait counters (device), with --wait-stats: kDmStatTBins blocks
     unsigned long long* ptab0 = nullptr;   // [n_layers * n_expert] CUDA0 blob address or 0
     unsigned int* pub = nullptr;           // [rings][4] the FFN read's counts for the ring's block (HcFusedArgs::pub_ctr)
     unsigned int* cseen = nullptr;         // the combine's last ring whose CPU word it saw (dec_moe_combine's cpu_seen)
@@ -37,6 +37,13 @@ struct DecMoe {
     uint32_t* landed_pin = nullptr;        // pinned: the need copies' sources, a ring of kPinSlots
     int landed_i = 0;
     int64_t wstat_windows = 0, wstat_t = 0;
+    // --wait-stats, mapped: per ring the host's ns from the doorbell seen to the pool's word raised (the combine reads it)
+    uint32_t* h_host_ns = nullptr; uint32_t* m_host_ns = nullptr;
+    // --wait-stats, host side, per window width and layer (kWsHost words each: layers, distinct CPU experts, their
+    // bytes, ns in the pool call, ns gathering the PLE rows, ns from the doorbell seen to the pool's word raised), and
+    // per window width the windows and their ns from run_begin to the GPU's finish
+    std::vector<unsigned long long> hstat, hwin;
+    static constexpr int kWsHost = 6;
     // mapped: per ring header, FFN input and q8_1 rows; [0] the peer's ring, [16] its done ring, [32] its abort
     // record (kDmDiagWords); the peer's rows
     basalt::kernels::DmRing* h_ring = nullptr; basalt::kernels::DmRing* m_ring = nullptr;

@@ -216,6 +216,10 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag(h_flagB_, want);
         }
+        if (dm && dm_->h_host_ns != nullptr) {   // --wait-stats: the host's time is not taken here
+            dm_->h_host_ns[k] = 0;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
         *flag = want;
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);

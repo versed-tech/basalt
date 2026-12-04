@@ -22,6 +22,7 @@
 // SOFTWARE.
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "dec_moe_stats.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/diag.hpp"
 #include <cuda_runtime.h>
@@ -136,7 +137,8 @@ __device__ __forceinline__ void st_release_gpu(unsigned* p, unsigned v) {
 // kernel runs) are loaded before pdl_wait, only the mapped tiers' rows after it.  TAG: the peers' rows carry their
 // own arrival (a dword still holding the tag word is not yet written).  WAITC (with TAG, not DEP): no wait kernel runs
 // before this one; when the layer has CPU entries one thread of the launch waits for the CPU pool's word (cpu_done)
-// and passes the ring on through cpu_seen (device), and the others read the tiers' rows once it has.
+// and passes the ring on through cpu_seen (device), and the others read the tiers' rows once it has.  `stats` (WAITC):
+// that thread also stamps the launch's start (CUDA0's work done) and the word seen, and records the layer.
 template<int KM, bool DEP, bool TAG = false, bool WAITC = false>
 __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float* peer_rows, const float* cpu_rows,
                                    const DmPlan* __restrict__ plan, const float* __restrict__ weights,
@@ -144,8 +146,11 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
                                    float* __restrict__ output, int64_t n_embd, int k,
                                    const volatile uint32_t* tag_done = nullptr, uint32_t ring = 0,
                                    const volatile uint32_t* cpu_done = nullptr, unsigned* cpu_seen = nullptr,
-                                   const float* __restrict__ sh_gate = nullptr) {
+                                   const float* __restrict__ sh_gate = nullptr, unsigned long long* stats = nullptr,
+                                   int layer = 0, const volatile uint32_t* host_ns = nullptr) {
     static_assert(!WAITC || (TAG && !DEP), "the CPU pool's word is waited for inside a plain launch");
+    const bool waiter = WAITC && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0;
+    const unsigned long long t_start = waiter && stats != nullptr ? dm_clock() : 0ull;
     __shared__ int s_kind[16];
     // the next kernel (the hc read) may start its blocks and stage weights while this one waits
     if (DEP || WAITC) pdl_launch_dependents();
@@ -193,13 +198,21 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
         // holding this ring means this ring's word was seen.
         const bool cpu = plan->counts[3] > 0;
         pmark = !cpu && plan->counts[2] > 0;   // only the peers' rows to wait for
-        if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
+        if (waiter) {
             if (cpu) {
                 st_release_gpu(cpu_seen, ring | 0x80000000u);   // waiting for the pool
                 while (*cpu_done < ring) __nanosleep(64);
                 __threadfence_system();
+                if (stats != nullptr) {
+                    stats[4] = stats[3] = dm_clock();
+                    stats[5] = host_ns != nullptr ? (unsigned long long) *host_ns : 0ull;
+                }
             }
             st_release_gpu(cpu_seen, pmark ? ring | 0x40000000u : ring);   // (pmark: waiting for the peers' rows)
+            if (stats != nullptr) {   // after the release: the other blocks do not wait for the counters
+                stats[1] = t_start;
+                dm_stat_record(stats, plan, layer);
+            }
         }
         if (cpu)
             while (ld_acquire_gpu(cpu_seen) != ring) __nanosleep(32);
@@ -262,7 +275,8 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
                      const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k, int n_tok,
                      const volatile uint32_t* peer_done_m, const volatile uint32_t* host_flag_m, uint32_t ring,
                      void* stream, bool dep, const volatile uint32_t* tag_done, const volatile uint32_t* cpu_done,
-                     unsigned* cpu_seen, const float* shared_gate) {
+                     unsigned* cpu_seen, const float* shared_gate, unsigned long long* stats, int layer,
+                     const volatile uint32_t* host_ns) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 ||
         (cpu_done != nullptr && (dep || tag_done == nullptr || cpu_seen == nullptr)))
         throw std::invalid_argument("dec_moe_combine requires a stream, width, 1..15 experts, tokens");
@@ -279,18 +293,20 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
         const int ki = int(k);
         const volatile uint32_t* none = nullptr;
         unsigned* nseen = nullptr;
+        unsigned long long* nstat = nullptr;
         if (cpu_done != nullptr)
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false, true, true>, parts, peer_rows_m, cpu_rows_m, plan,
-                                      weights, shared, output, n_embd, ki, tag_done, ring, cpu_done, cpu_seen, shared_gate);
+                                      weights, shared, output, n_embd, ki, tag_done, ring, cpu_done, cpu_seen, shared_gate,
+                                      stats, layer, host_ns);
         else if (dep && tag_done != nullptr)
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, true, true>, parts, peer_rows_m, cpu_rows_m, plan, weights,
-                                      shared, output, n_embd, ki, tag_done, ring, none, nseen, shared_gate);
+                                      shared, output, n_embd, ki, tag_done, ring, none, nseen, shared_gate, nstat, 0, none);
         else if (dep)
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, true>, parts, peer_rows_m, cpu_rows_m, plan, weights,
-                                      shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate);
+                                      shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate, nstat, 0, none);
         else
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false>, parts, peer_rows_m, cpu_rows_m, plan, weights,
-                                      shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate);
+                                      shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate, nstat, 0, none);
         const auto error = cudaGetLastError();
         if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
         return;

@@ -226,15 +226,29 @@ bool dec_moe_zero_words(unsigned int* p, int n, void* stream);
 bool dec_moe_table_load(void* stream);
 
 /// DM_WAIT_STATS: per layer, the times of the doorbell, CUDA0's own work done and each tier landed (CUDA0's
-/// clock), summed per peer-entry count and per layer.  Words: [0, 4) the layer's times; kDmStatBucket + 8 b + j for
-/// layers with min(peer entries, 15) == b: j 0 layers, 1 the tiers landed after CUDA0's work, 2 ns waited, 3 ns from
-/// the doorbell to the peer's rows, 4 ns from the doorbell to CUDA0's work done, 5 with CPU entries, 6 / 7 ns the peer /
-/// the CPU pool landed after CUDA0's work; kDmStatLayer + kDmStatPerLayer l + j for layer l: j 0 peer entries, 1
-/// layers, 2 ns waited, 3 / 4 ns the CPU pool / the peer landed after CUDA0's work, 5 ns from the doorbell to CUDA0's
-/// work done, 6 ns from the doorbell to the peer's rows, 7 layers with peer entries; then per CPU-entry count.
-constexpr int kDmStatBucket = 8, kDmStatLayer = kDmStatBucket + 16 * 8, kDmStatLayers = 64, kDmStatPerLayer = 8;
+/// clock), summed per peer-entry count and per layer.  Words: [0, 6) the layer's times (doorbell, CUDA0's work done,
+/// the peer landed, every tier landed, the CPU pool landed) and the host's ns from seeing the doorbell to raising the
+/// pool's word (0: not known); kDmStatBucket + 8 b + j for layers with min(peer entries,
+/// 15) == b: j 0 layers, 1 the tiers landed after CUDA0's work, 2 ns waited, 3 ns from the doorbell to the peer's rows,
+/// 4 ns from the doorbell to CUDA0's work done, 5 with CPU entries, 6 / 7 ns the peer / the CPU pool landed after
+/// CUDA0's work; kDmStatLayer + kDmStatPerLayer l + j for layer l: j 0 peer entries, 1 layers, 2 ns waited, 3 / 4 ns
+/// the CPU pool / the peer landed after CUDA0's work, 5 ns from the doorbell to CUDA0's work done, 6 ns from the
+/// doorbell to the peer's rows, 7 layers with peer entries, 8 layers with CPU entries, 9 CPU entries, 10 ns from the
+/// doorbell to the CPU pool's word seen, 11 the host's ns from the doorbell seen to the word raised; with the host's
+/// time known, the word is taken as raised at the doorbell plus it: 12 layers where that was before CUDA0's work was
+/// done, 13 ns it was early by; 14 layers where it was after, 15 ns from it to the word seen (the hand-off: the host
+/// seeing the doorbell, the word reaching CUDA0); 16 + h layers whose wait falls in bucket h (kDmStatHist: none, then
+/// under 4, 8, 16, 32, 64, 128 us, and the rest); then per CPU-entry count.  One such block per window width (kDmStatTBins, dec_moe_stats_for).
+constexpr int kDmStatHist = 8;
+constexpr int kDmStatBucket = 8, kDmStatLayer = kDmStatBucket + 16 * 8, kDmStatLayers = 64;
+constexpr int kDmStatPerLayer = 16 + kDmStatHist;
 constexpr int kDmStatCpu = kDmStatLayer + kDmStatPerLayer * kDmStatLayers;   ///< + 2 min(CPU entries, 7): layers, ns to landed
 constexpr int kDmStatWords = kDmStatCpu + 16;
+/// Window widths 1..kDmStatTBins each count into their own block of kDmStatWords.
+constexpr int kDmStatTBins = 8;
+inline unsigned long long* dec_moe_stats_for(unsigned long long* w, int n_tok) {
+    return w == nullptr ? nullptr : w + (size_t) kDmStatWords * (size_t) ((n_tok < 1 ? 1 : n_tok > kDmStatTBins ? kDmStatTBins : n_tok) - 1);
+}
 /// One line per peer-entry count and two per-layer lines from the counters (host copy).
 std::string dec_moe_stats_text(const unsigned long long* w, double windows);
 
@@ -274,12 +288,16 @@ void dec_moe_peer_math_test(const NativeExpertLayout& L, const unsigned long lon
 /// ring with bit 30 set until that thread's own peer rows are in.
 /// `shared_gate` ([n_tok], or null): `shared` is the shared expert before its per-token gate, and the combine applies
 /// it as shared_expert_multi does (one IEEE product per value) before the add.
+/// `stats` (with cpu_done, or null): DM_WAIT_STATS's block for this window width; the thread that waits for the pool
+/// stamps CUDA0's work done as the launch starts and the pool's word seen, reads the host's time from `host_ns` (one
+/// mapped word, or null) and records the layer as dec_moe_wait would.
 constexpr uint32_t dec_moe_tag_word() { return 0x7fa5a5a5u; }
 void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* cpu_rows_m, const DmPlan* plan,
                      const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k, int n_tok,
                      const volatile uint32_t* peer_done_m, const volatile uint32_t* host_flag_m, uint32_t ring,
                      void* stream, bool dep = false, const volatile uint32_t* tag_done = nullptr,
                      const volatile uint32_t* cpu_done = nullptr, unsigned int* cpu_seen = nullptr,
-                     const float* shared_gate = nullptr);
+                     const float* shared_gate = nullptr, unsigned long long* stats = nullptr, int layer = 0,
+                     const volatile uint32_t* host_ns = nullptr);
 
 }  // namespace basalt::kernels

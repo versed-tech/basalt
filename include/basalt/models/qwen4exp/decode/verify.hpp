@@ -426,6 +426,13 @@ private:
     /// One step of the host's service of the window's rings: 1 = every ring served, 0 = the GPU has not reached the next
     /// one, -1 = an error.
     int serve_poll(PoolMultiFn pool, void* user, std::string& err);
+    /// --wait-stats: a ring's host side (its distinct CPU experts, the pool call's and the PLE gather's ns, the doorbell
+    /// seen to the word raised) into the counters.
+    void wait_stats_host(int T, int64_t layer, const int32_t* ids, const int32_t* kind, int n,
+                         double ns_pool, double ns_ple, double ns_raise);
+    /// --wait-stats: the counters since the last report into the log (a summary, then one `wstat` line per window width
+    /// and layer and one `wstat_win` line per width), and zeroed.
+    void wait_stats_report();
     struct WindowFlight {
         int T = 0;
         int64_t pos0 = 0;
@@ -435,6 +442,7 @@ private:
         bool waiting = false;               ///< the wait for ring k has started
         uint32_t spins = 0;
         std::chrono::steady_clock::time_point wait_t0, last_flush;
+        std::chrono::steady_clock::time_point t0;   ///< run_begin's start (--wait-stats' window time)
     } fl_;
     // the pair's snapshot and optimistic commit
     void* pair_snap_ = nullptr;

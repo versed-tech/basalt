@@ -182,15 +182,17 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         // --wait-stats it also waits for the CPU pool's word itself, with no wait launch before it.
         const bool dm_tag = v_.dm_->tags || (v_.dm_->tag && (v_.dm_->wstat == nullptr || !v_.dm_->xp.empty()));
         const volatile uint32_t* tag_done = !dm_tag ? nullptr : v_.dm_->xp.empty() ? v_.dm_->m_w + 16 : v_.dm_->m_w + 60;
+        unsigned long long* const wstat = dec_moe_stats_for(v_.dm_->wstat, T);
         if (!v_.dm_->tags) {
             PdlScope pw(false);
-            dec_moe_wait(v_.dm_->plan, v_.dm_->m_w + 16, v_.m_flag_, ring, cs, v_.dm_->wstat, (int) l, true, dm_tag);
+            dec_moe_wait(v_.dm_->plan, v_.dm_->m_w + 16, v_.m_flag_, ring, cs, wstat, (int) l, true, dm_tag);
         }   // true: the combine is the wait's programmatic dependent
         stamp(l, 23);
         try {
             dec_moe_combine(v_.parts_, v_.dm_->m_rows, v_.m_ymiss_, v_.dm_->plan, v_.w_, v_.shared_, v_.bo_, N, K, n, nullptr, nullptr,
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
-                            sh_read ? v_.sh_g_ : nullptr);
+                            sh_read ? v_.sh_g_ : nullptr, v_.dm_->tags ? wstat : nullptr, (int) l,
+                            v_.dm_->tags && v_.dm_->m_host_ns != nullptr ? v_.dm_->m_host_ns + (ring - 1) : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
     } else if (n > 1) {   // one launch for the window's rows
         try {

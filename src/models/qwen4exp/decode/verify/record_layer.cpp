@@ -327,7 +327,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ra.xseq_m[q] = x.m_w;
         }
         ra.ring = (uint32_t) (r + 1); ra.ctr = v_.dm_->ctr;
-        ra.stats = v_.dm_->wstat;
+        ra.stats = basalt::kernels::dec_moe_stats_for(v_.dm_->wstat, T);
         ra.peer_cap = 0;
         ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
         if (v_.dm_->stage_src != nullptr && (v_.batch_rec_ || v_.stage_single_)) {   // batch windows, or every window by share

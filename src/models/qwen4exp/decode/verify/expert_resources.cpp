@@ -86,14 +86,17 @@ bool Verifier::dm_init(std::string& err) {
     if (ok)
         ok = cudaMalloc((void**) &d->ptab0, (size_t) LE * 8) == cudaSuccess &&
              cudaMemset(d->ptab0, 0, (size_t) LE * 8) == cudaSuccess;
-    if (ok && diagnostics().wait_stats)
-        ok = cudaMalloc((void**) &d->wstat, kDmStatWords * 8) == cudaSuccess &&
-             cudaMemset(d->wstat, 0, kDmStatWords * 8) == cudaSuccess;
+    if (ok && diagnostics().wait_stats) {
+        const size_t words = (size_t) kDmStatWords * kDmStatTBins;
+        ok = cudaMalloc((void**) &d->wstat, words * 8) == cudaSuccess && cudaMemset(d->wstat, 0, words * 8) == cudaSuccess &&
+             mapped((size_t) d->rings * 4, (void**) &d->h_host_ns, (void**) &d->m_host_ns);
+        d->hstat.assign((size_t) kDmStatTBins * kDmStatLayers * DecMoe::kWsHost, 0ull);
+        d->hwin.assign((size_t) kDmStatTBins * 2, 0ull);
+    }
     if (ok && (route_tail_skip_ > 0 || route_prior_ > 0.0f))
         ok = cudaMalloc((void**) &d->route_counts, 8 * 8) == cudaSuccess && cudaMemset(d->route_counts, 0, 8 * 8) == cudaSuccess;
     if (!ok) { err = "verify: device-planned MoE buffers"; return false; }
     d->rows_words = (size_t) (T * K * N);
-    d->tags = d->wstat == nullptr;
     d->shadow0.assign((size_t) LE, INT32_MIN);
     d->shadow1.assign((size_t) LE, -1);
     d->pin_stride = (size_t) LE * 24;   // [res0 | ptab0 | res1 | ptab1] per slot
@@ -182,6 +185,8 @@ bool Verifier::dm_init(std::string& err) {
             if (!ok) { err = "verify: device-planned MoE buffers of a further peer"; return false; }
         }
     }
+    // the combine waits for the CPU pool's word itself; with --wait-stats and a peer, dec_moe_wait times the peer's rows
+    d->tags = d->wstat == nullptr || (d->pdev < 0 && d->xp.empty());
     if (d->pdev >= 0) {
         hs_init();
         gs_init();
@@ -309,7 +314,7 @@ void Verifier::dm_free() {
     if (d->stage_host) cudaFreeHost(d->stage_host);
     if (d->pin) cudaFreeHost(d->pin);
     if (d->landed_pin) cudaFreeHost(d->landed_pin);
-    for (void* h : {(void*) d->h_ring, (void*) d->h_x, (void*) d->h_xq, (void*) d->h_w, (void*) d->h_rows})
+    for (void* h : {(void*) d->h_ring, (void*) d->h_x, (void*) d->h_xq, (void*) d->h_w, (void*) d->h_rows, (void*) d->h_host_ns})
         if (h) cudaFreeHost(h);
     delete d;
     dm_ = nullptr;

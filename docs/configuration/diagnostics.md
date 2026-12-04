@@ -27,7 +27,7 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 | `--gpu-only-full` | CLI | Replay every graph and the head, no pool: the per-token GPU floor. Not with `gpu-mode split`. |
 | `--gpu-stages` | CLI | Time each layer's three graphs, print, exit. Not with `gpu-mode split`. |
 | `--profile` | serve | GPU stage times per request. Not for A/B timing. |
-| `--wait-stats` | serve | Host wait times in the decode loop. |
+| `--wait-stats` | serve | Where decode waits for the CPU pool: every 200 windows the engine log gets a summary, then per window width and layer one `wstat` line (the GPU's wait, the CPU pool's work and landing, the host's hand-off, a wait histogram) and per width one `wstat_win` line (windows, wall ns). Costs a little decode speed. |
 | `--decode-timing` | serve | One line per request on where decode time went. |
 | `--draft-log FILE` | serve | One line per verify window (width, accepted, time). |
 
