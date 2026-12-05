@@ -45,12 +45,11 @@ std::vector<int32_t> Verifier::staged_table(int64_t blob, int stage_slots, doubl
     return kt;
 }
 
-// The link rate the staged copies reach changed: the device tail's staged share is planned again for it (not a
-// set_pcie_frac share, which the link rate does not change)
+// The link rate the staged copies reach changed: the device tail's staged share is planned again for it
 void Verifier::set_staged_link(double gbps) {
     link_gbps_ = gbps;
     DecMoe* d = dm_;
-    if (d == nullptr || d->stage_k == nullptr || d->stage_blob <= 0 || pcie_frac_ >= 0.0) return;
+    if (d == nullptr || d->stage_k == nullptr || d->stage_blob <= 0) return;
     const std::vector<int32_t> kt = staged_table(d->stage_blob, d->stage_slots, gbps);
     const OnDevice on_device(device_);
     (void) basalt::core::device_copy(d->stage_k, kt.data(), kt.size() * 4, cudaMemcpyHostToDevice);
@@ -249,29 +248,16 @@ bool Verifier::dm_init(std::string& err) {
     // is never staged; the addresses are read again before a batch window when the source's places moved (a swap).
     // The count staged for m misses balances the pool's time for the rest against the copy's, both reading host
     // memory at once.
-    // With set_pcie_frac's share the split is floor(m * share) in every window, and the layers' blobs may differ in
-    // size: the staging slots are spaced for the largest.
-    const bool by_share = pcie_frac_ >= 0.0;
     bool stage = !float_rows && d->pdev < 0 && d->xp.empty() && lb_ == 0 && le_ == g.n_layers && hand_in_ == nullptr &&
-                 warm_src_ != nullptr && staging_ != nullptr && warm_src_->pcie_layer(0) && lay.fmt[0].bytes % 16 == 0 &&
-                 !(by_share && pcie_frac_ <= 0.0);
-    int64_t blob = (int64_t) lay.fmt[0].bytes;
-    for (int64_t l = 1; stage && l < g.n_layers; ++l) {
-        const int64_t b = (int64_t) lay.fmt[(size_t) l].bytes;
-        stage = by_share ? b % 16 == 0 : b == blob;
-        blob = std::max(blob, b);
-    }
-    const int64_t stride = dec_moe_stage_stride(blob);
+                 warm_src_ != nullptr && staging_ != nullptr && warm_src_->pcie_layer(0) && lay.fmt[0].bytes % 16 == 0;
+    for (int64_t l = 1; stage && l < g.n_layers; ++l) stage = lay.fmt[(size_t) l].bytes == lay.fmt[0].bytes;
+    const int64_t blob = (int64_t) lay.fmt[0].bytes, stride = dec_moe_stage_stride(blob);
     const int stage_slots =
         (int) std::min<int64_t>(kDmStageMax, (int64_t) (kStagingBlobs * (int64_t) lay.max_blob) / stride);
     if (stage && stage_slots >= 1) {
         // per layer: the pool's experts after its doorbell, the staged ones after the copy, their own launches and
         // the combine's wait for them
-        std::vector<int32_t> kt = staged_table(blob, stage_slots, link_gbps_);
-        if (by_share) {
-            const int share_num = (int) (pcie_frac_ * 256.0 + 0.5);
-            for (int m = 1; m <= kDmCap; ++m) kt[(size_t) m] = std::min(stage_slots, (m * share_num) >> 8);
-        }
+        const std::vector<int32_t> kt = staged_table(blob, stage_slots, link_gbps_);
         d->stage_blob = blob;
         d->stage_slots = stage_slots;
         int st_least = 0, st_greatest = 0;   // the copy's blocks go first as the FFN read's leave the SMs
@@ -291,14 +277,6 @@ bool Verifier::dm_init(std::string& err) {
         d->stage_blocks = 8;
         d->stage_min = 1;
         while (d->stage_min < kDmCap && kt[(size_t) d->stage_min] == 0) ++d->stage_min;
-        stage_single_ = by_share;
-        if (by_share)
-            basalt::log::info("basalt verify", "the staged share: %.2f of each layer's CPU misses over PCIe in every window "
-                                 "(from %d misses, %d staging slots of %lld bytes)", pcie_frac_, d->stage_min, stage_slots,
-                              (long long) stride);
-    } else if (by_share && pcie_frac_ > 0.0) {
-        basalt::log::warn("basalt verify", "--pcie-frac: the staged share is off on this setup (it needs one card, no layer "
-                             "split, the experts' RAM copies mapped for the GPU and 16-byte blobs)");
     }
     std::string served;
     if (d->pdev >= 0) {

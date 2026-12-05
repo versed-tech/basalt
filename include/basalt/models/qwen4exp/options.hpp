@@ -93,8 +93,6 @@ struct Options : CommonOptions {
     /// The share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the pinned arena while the
     /// CPU computes the rest (host-planned verify windows).  Set from the startup link probe.
     double pcie_frac = -1.0;
-    /// --pcie-frac given: the share also splits every one-conversation verify window's misses (floor(m * share)).
-    bool pcie_frac_given = false;
     /// Every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into the VRAM tier in
     /// place of the least-routed resident ones (decayed counts).  0 = static residency.
     int adapt_every = 4;
