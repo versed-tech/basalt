@@ -141,9 +141,6 @@ public:
     /// that finishes early claims another: the more and smaller the tasks, the shorter the wait for the slowest one
     /// at the end of a phase, until the claim traffic and the short streams cost more than the tail they remove.
     static constexpr int kTasksPerThread = 12;
-    /// A layer of at most kFewExperts experts (decode) takes fewer, longer tasks: each task opens a new stream from RAM,
-    /// and with few experts that start-up costs more than the tail it shortens.
-    static constexpr int kFewExperts = 4, kTasksPerThreadFew = 6;
     static constexpr int kTasksPerThreadAvx2 = 8;   // the native multi-token path on AVX2
     /// Work for the parked workers between batches (not the host thread): `fn(ctx, worker, workers, stop)` runs once
     /// per worker index and must return soon after `stop` reads true.  Returns at once.  The next batch, `idle_stop`
