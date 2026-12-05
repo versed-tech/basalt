@@ -52,6 +52,7 @@ struct MP {
     unsigned* cnt;                       // [2][NCTR] hand-off counters, then the arrival ticket
     unsigned par;                        // the counter set of this launch
     int pair_only;                       // bench: stop after the pair
+    int out;                             // the output projection in the chain (0: it ends at the recurrence's q8_1)
     TmaDesc stm;                         // rec state [S rows][R_HV * S], box S x S
     unsigned long long* stamps;          // bench: [launch][CTA][point] phase times
     int lay;                             // bench: the launch's index in the stamp buffer
@@ -123,16 +124,20 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     STP(tid == 0, ST_ENTRY);
     unsigned PH = 0;   // mbarrier parities (PB_*)
     unsigned* c = p.cnt + (size_t) p.par * NCTR;
-    // the full-size grid keeps its tuned split; a smaller one (fewer SMs) deals the tiles round-robin, puts the rec heads on
-    // the last min(heads, G) CTAs (a CTA takes several heads when there are fewer) and gives a CTA several out tiles
+    // the full-size grid keeps its tuned split. On a smaller grid an instance with the qkv-first split (-4) keeps it while
+    // the grid has at least 2 x R_HV CTAs (as many other CTAs as rec ones): the rec CTAs take no z tiles, so they reach
+    // the qkv wait as soon as their own qkv rows are out. Below that, and for every other instance, a smaller grid deals
+    // the tiles round-robin. Either way the rec heads go on the last min(heads, G) CTAs (a CTA takes several heads when
+    // there are fewer) and a CTA may take several out tiles
     const bool full = MID_TUNED && G == R_CTA0 + R_HV;
-    const PSplit ps = full ? p_split(b, G, -3) : p_split(b, G, G == R_CTA0 + R_HV ? MID_SPLIT : -1);
+    const bool split = G == R_CTA0 + R_HV || (MID_SPLIT == -4 && G >= 2 * R_HV);
+    const PSplit ps = full ? p_split(b, G, -3) : p_split(b, G, split ? MID_SPLIT : -1);
     const int mine = ps.n;
     const int rec_n = G < R_HV ? G : R_HV, rec0 = G - rec_n;
     const bool rec_role = b >= rec0;
     const int n_heads = rec_role ? (R_HV - (b - rec0) + rec_n - 1) / rec_n : 0;
     constexpr int O_TILES = O_NOUT / 16;
-    const int n_out = b < O_TILES ? (O_TILES - b + G - 1) / G : 0;
+    const int n_out = p.out != 0 && b < O_TILES ? (O_TILES - b + G - 1) / G : 0;
     const bool out_role = n_out > 0;
     // the weights do not depend on the first read: the CTA's first pair tiles and the rec head's state and conv history
     // are requested before the grid dependency wait
@@ -197,7 +202,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             rw[(g + 8) * kMaxCols + 2 * t] = acc[2];
             rw[(g + 8) * kMaxCols + 2 * t + 1] = acc[3];
             barn(2 + gi, 256);
-            STP(ltid == 0, ST_TILE0 + k);
+            STP(ltid == 0 && k < ST_PAIR_REL - ST_TILE0, ST_TILE0 + k);   // the first tiles only: the record has room for seven
             const bool qrel = ps.tile(k) < P_NTQ && (k + 2 >= mine || ps.tile(k + 2) >= P_NTQ);   // this group's last qkv tile
             if (ltid == 0 && k + ns < mine && !qrel) { pfence(); m_fill(p, P, ps, k + ns, sm); }   // the slot's next tile
             if (ltid < 16 * kMaxCols) {
@@ -627,6 +632,13 @@ void MID_FN(mid_chain_init)() {
 int mid_chain_ring_slots(int type_q, int type_z, int type_o) { return make_geo(type_q, type_z, type_o, 4).ns; }
 #endif
 
+#ifndef MID_VARIANT
+// the out phase adds a row as dense_tc_one does (Q8_0: as the two-warp-group 1024-value chunks)
+bool mid_chain_out_exact(int type_o, const void* wo) {
+    return dense_tc_layout(type_o, O_NIN, O_NOUT, wo) == (type_o == 8 ? DenseTcLayout::split2 : DenseTcLayout::one);
+}
+#endif
+
 bool MID_FN(mid_chain_supported)(const MidChainArgs& a) {
 #ifndef MID_VARIANT
     if (a.rec.n_embd == 2048) return mid_chain_supported_a3b(a);
@@ -662,6 +674,7 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
     p.abv = d.abv;
     p.cnt = d.cnt;
     p.pair_only = a.pair_only ? 1 : 0;
+    p.out = a.out ? 1 : 0;
     p.stamps = a.stamps;
     p.lay = a.ord;
     CUtensorMap stm_map;
