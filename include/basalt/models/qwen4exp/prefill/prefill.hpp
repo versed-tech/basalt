@@ -126,9 +126,12 @@ public:
     /// at 2,048, 19% at 3,072 and 22% at 4,096; hence 2,048, the first chunk size past T*.
     ///
     /// The value is tuned on that machine.  T* moves with B and P: a larger expert cache lowers B and T*, a slower
-    /// link (PCIe 4.0, fewer lanes) raises B / P and T*, and a faster CPU or GPU MMQ lowers s and raises T*.  The same
-    /// value also caps the rows a peer card takes (peer_tokens).
+    /// link (PCIe 4.0, fewer lanes) raises B / P and T*, and a faster CPU or GPU MMQ lowers s and raises T*.
+    /// One card: every expert is routed from a few hundred tokens on, so streaming them all costs the same as staging
+    /// the routed ones and spares each layer's host sync.  With a second card (kStreamAllMinPeer) the chunks below it
+    /// keep the peer's share.
     static constexpr int64_t kStreamAllMinDefault = 2048;
+    static constexpr int64_t kStreamAllMinPeer = 6144;
     static void set_stream_all_min(int64_t tokens);
 
     /// The streamed ring's depth for the layouts made from now on (`relayout`, `bytes_needed`, `ring_slots_for`); at
