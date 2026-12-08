@@ -84,9 +84,7 @@ constexpr int kOutRows = 3072;           // the attention output's width (heads 
 constexpr int kStage = 64;               // windows whose tokens and positions are in flight from the pinned ring at once
 constexpr int kSegWords = (sizeof(bk::WindowSegs) + 15) / 4;   // device WindowSegs words staged alongside tokens & positions
 
-int call_rows_of(const InklingModel& m) {
-    return m.sessions() > 1 ? std::min(kMaxRows, m.sessions() * kWindowRows) : kWindowRows;
-}
+int call_rows_of(const InklingModel& m) { return plan_batch_rows(m.sessions()); }
 
 // The forward scratch: the rows of one call through the layers and the head. Every session of the model runs on the same
 // buffers (Shared below), one call at a time: each call syncs its stream before it returns, and a batch window syncs every
@@ -488,6 +486,7 @@ public:
             for (const Segment& sg : segs_) pulls = std::max(pulls, sg.pull.size());
             sh_ = std::make_shared<Shared>();
             if (!sh_->init(m_, stream_, (int) pulls, err)) return false;
+            sh_->batch.set_slots(m_.sessions());
             m_.shared() = sh_;
         }
         static_cast<Scratch&>(*this) = sh_->x;
@@ -977,9 +976,7 @@ public:
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         if (m_.wedged()) return wedged();
         DsDrawMeta dm{};
-        const bool narrow = has_sampling_ &&
-                            bk::sampler_list_len(sampling_.top_k, g_.n_vocab) <= bk::kSamplerNarrowMax;
-        if (narrow && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts) {
+        if (has_sampling_ && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts) {
             dm.anchor = anchor;
             dm.pos = (int32_t) pos;
             dm.top_k = sampling_.top_k;
@@ -2383,9 +2380,7 @@ private:
         }
         sampling_ = sp;
         has_sampling_ = true;
-        // Drawn drafts verify exactly on the sampler's narrow lists; the wide path only takes them for a list of 64 or fewer
-        const bool narrow = bk::sampler_list_len(sp.top_k, g_.n_vocab) <= bk::kSamplerNarrowMax;
-        const int drawn_n = (narrow && r.drawn_drafts && t0 == 0 && rows > 1 && !sp.greedy && sp.temperature > 0.0f && sp.draw_drafts)
+        const int drawn_n = (r.drawn_drafts && t0 == 0 && rows > 1 && !sp.greedy && sp.temperature > 0.0f && sp.draw_drafts)
                                 ? dspark_.drawn_prefix(r.tokens + 1, rows - 1)
                                 : 0;
         if (drawn_n > 0) {
