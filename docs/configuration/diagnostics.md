@@ -30,7 +30,7 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 | `--gpu-only-full` | CLI | Replay every graph and the head, no pool: the per-token GPU floor. Not with `gpu-mode split`. |
 | `--gpu-stages` | CLI | Time each layer's three graphs, print, exit. Not with `gpu-mode split`. |
 | `--profile` | serve | GPU stage times per request. Not for A/B timing. |
-| `--wait-stats` | serve | Where decode waits for the CPU pool: every 200 windows the engine log gets a summary, then per window width and layer one `wstat` line (the GPU's wait, the CPU pool's work and landing, the host's hand-off, a wait histogram) and per width one `wstat_win` line (windows, wall ns). Costs a little decode speed. |
+| `--wait-stats` | serve | Host wait times in the decode loop. |
 | `--gap-warnings[=N\|all]` | serve | A warning line per decode gap over N ms (default 50), naming its cause; `all` drops the per-slot limit; at most 1000 lines an hour, then one capped line. `basalt serve --debug` turns it on. |
 | `--trace-ring[=S]` | serve | Flight recorder: keeps the last S s of trace events in RAM (default 10, at most 60), dumped to a JSON file by `POST /v1/trace`; the dumps open in [ui.perfetto.dev](https://ui.perfetto.dev). `basalt serve --debug` turns it on. |
 | `--trace-dir DIR` | serve | Where the trace dumps go (default `basalt-traces`). |

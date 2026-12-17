@@ -428,7 +428,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ra.xseq_m[q] = x.m_w;
         }
         ra.ring = (uint32_t) (r + 1); ra.ctr = v_.dm_->ctr;
-        ra.stats = basalt::kernels::dec_moe_stats_for(v_.dm_->wstat, T);
+        ra.stats = v_.dm_->wstat;
         ra.peer_cap = 0;
         ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
         PdlScope pr(false);   // after the router's kernel: a plain launch
