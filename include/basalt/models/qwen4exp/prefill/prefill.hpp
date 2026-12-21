@@ -151,27 +151,14 @@ public:
     ///              link of P bytes/s), and the fused v2 kernels compute them at g per token beside the copies
     ///   staged:    t_r(T) ~= t_r(T0) + s * (T - T0)
     ///              only the routed experts are copied and the CPU computes a share of them (cpu_share_now); the GPU
-    ///              runs MMQ on the rest.  At a few thousand tokens and top-10 of 512 nearly every expert is routed
+    ///              runs MMQ on the rest.  At a few thousand tokens nearly every expert of a layer is routed
     ///              anyway, so this saves link bytes only through the CPU's share, and its cost grows with T at a slope
     ///              s set by the CPU, its RAM and MMQ - not by the link.
     /// Streaming pays from the T where the staged cost reaches the streamed floor B / P:
     ///   T* ~= T0 + (B / P - t_r(T0)) / s
-    /// B / P follows from the hardware (the resident set and the link's probed speed); s and t_r(T0) must be measured.
-    ///
-    /// Worked example (RTX 5080 on PCIe 5.0 x16, Qwen3.8-Flash-Next GSQ-RCO IQ3_XXS pack, 5,909 of 48 * 512 = 24,576
-    /// expert blobs resident, about 1.71 MB each):
-    ///   B   = (24,576 - 5,909) * 1.71 MB  ~= 31.9 GB
-    ///   P   = 57.9 GB/s (the start's PCIe probe)            -> B / P ~= 0.55 s
-    ///         measured streamed chunks: 0.58 s at 1,024 tokens, 0.55 s at 1,536, 0.58 s at 2,048 (the floor), then
-    ///         0.68 s at 3,072 and 0.82 s at 4,096
-    ///   staged, measured: t_r(1,536) ~= 0.50 s; 0.61 s at 2,048, 0.80 s at 3,072, 1.00 s at 4,096
-    ///         -> s ~= (1.00 - 0.50) s / (4,096 - 1,536) ~= 0.195 ms per token
-    ///   T*  ~= 1,536 + (0.55 - 0.50) s / 0.195 ms ~= 1,800 tokens
-    /// Measured (basalt-bench, alternating builds): streaming loses 12% at 1,024 tokens and 8% at 1,536, and gains 5%
-    /// at 2,048, 19% at 3,072 and 22% at 4,096; hence 2,048, the first chunk size past T*.
-    ///
-    /// The value is tuned on that machine.  T* moves with B and P: a larger expert cache lowers B and T*, a slower
-    /// link (PCIe 4.0, fewer lanes) raises B / P and T*, and a faster CPU or GPU MMQ lowers s and raises T*.
+    /// B / P follows from the resident set and the link's probed speed; s and t_r(T0) must be measured.  The default is
+    /// the first measured chunk size past T*.  T* moves with B and P: a larger expert cache lowers B and T*, a slower
+    /// link raises B / P and T*, and a faster CPU or GPU MMQ lowers s and raises T*.
     /// One card: every expert is routed from a few hundred tokens on, so streaming them all costs the same as staging
     /// the routed ones and spares each layer's host sync.  With a second card (kStreamAllMinPeer) the chunks below it
     /// keep the peer's share.
